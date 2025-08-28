@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Leitor de PDF — Tela Cheia (Canvas com Links)</title>
+  <style>
+    html, body { margin:0; height:100%; background:#000; }
+    #viewer { position:fixed; inset:0; overflow:auto; display:flex; flex-direction:column; align-items:center; }
+    .page { position:relative; margin:0; padding:0; }
+    .page canvas { display:block; background:#fff; border:none; margin:0; padding:0; /* REMOVIDO width:100%/height:auto para não distorcer */ }
+    .linkLayer { position:absolute; inset:0; pointer-events:auto; margin:0; padding:0; }
+    .linkLayer a { position:absolute; display:block; text-decoration:none; outline:none; border-radius:3px; }
+    .linkLayer a:hover { background:rgba(0,123,255,0.15); }
+    #loading { position:fixed; left:50%; top:50%; transform:translate(-50%, -50%); font:600 14px system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell; color:#fff; }
+  </style>
+</head>
+<body>
+  <div id="viewer" aria-label="Visualizador de PDF em tela cheia" role="main"></div>
+  <div id="loading">Carregando PDF…</div>
+
+  <script type="module">
+    import * as pdfjsLib from './pdf.mjs';
+
+    pdfjsLib.GlobalWorkerOptions.workerPort = new Worker(
+      new URL('./pdf.worker.mjs', import.meta.url),
+      { type: 'module' }
+    );
+
+    const params = new URLSearchParams(location.search);
+    const pdfUrl = params.get('file') || 'documento.pdf';
+
+    const viewer = document.getElementById('viewer');
+    const loading = document.getElementById('loading');
+
+    let pdfDoc = null;
+    let pageNodes = [];
+
+    function scaleForWidth(page, viewportWidth) {
+      const unscaled = page.getViewport({ scale: 1 });
+      return viewportWidth / unscaled.width; // ocupar 100% largura
+    }
+
+    function ensurePageNode(index) {
+      let node = pageNodes[index];
+      if (!node) {
+        node = document.createElement('div');
+        node.className = 'page';
+        node.setAttribute('data-page-number', index);
+        const canvas = document.createElement('canvas');
+        const linkLayer = document.createElement('div');
+        linkLayer.className = 'linkLayer';
+        node.appendChild(canvas);
+        node.appendChild(linkLayer);
+        pageNodes[index] = node;
+        viewer.appendChild(node);
+      }
+      return node;
+    }
+
+    function clearLinkLayer(node) {
+      const layer = node.querySelector('.linkLayer');
+      if (layer) layer.innerHTML = '';
+    }
+
+    function placeLink(rect, viewport, el) {
+      const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(rect);
+      const left = Math.min(x1, x2);
+      const top = Math.min(y1, y2);
+      const width = Math.abs(x1 - x2);
+      const height = Math.abs(y1 - y2);
+      Object.assign(el.style, { left:left+'px', top:top+'px', width:width+'px', height:height+'px', cursor:'pointer' });
+    }
+
+    async function renderLinks(page, viewport, node) {
+      const annotations = await page.getAnnotations();
+      const layer = node.querySelector('.linkLayer');
+      layer.innerHTML = '';
+      for (const a of annotations) {
+        if (a.subtype !== 'Link' || !a.rect) continue;
+        const anchor = document.createElement('a');
+        anchor.setAttribute('tabindex','0');
+        anchor.rel = 'noopener noreferrer';
+        if (a.url) { anchor.href = a.url; anchor.target = '_blank'; }
+        else if (a.unsafeUrl) { anchor.href = a.unsafeUrl; }
+        else if (a.dest || a.action==='GoTo') {
+          anchor.href = 'javascript:void(0)';
+          anchor.addEventListener('click', async e=>{
+            e.preventDefault();
+            try {
+              let dest = a.dest;
+              if (typeof dest==='string') dest = await pdfDoc.getDestination(dest);
+              if (Array.isArray(dest) && dest[0]) {
+                const pageRef = dest[0];
+                const pageIndex = await pdfDoc.getPageIndex(pageRef);
+                const targetNode = pageNodes[pageIndex+1];
+                if (targetNode) targetNode.scrollIntoView({behavior:'smooth'});
+              }
+            } catch(err){console.warn('Destino interno falhou:',err);}
+          });
+        }
+        placeLink(a.rect, viewport, anchor);
+        layer.appendChild(anchor);
+      }
+    }
+
+    async function renderPage(pageNumber, width) {
+      const page = await pdfDoc.getPage(pageNumber);
+      const scale = scaleForWidth(page, width);
+      const viewport = page.getViewport({ scale });
+      const node = ensurePageNode(pageNumber);
+      const canvas = node.querySelector('canvas');
+      clearLinkLayer(node);
+
+      // Ajusta canvas e wrapper para exatamente o tamanho do viewport
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+      // Mantém o tamanho CSS exatamente igual ao tamanho interno do canvas
+      canvas.style.width = viewport.width + 'px';
+      canvas.style.height = viewport.height + 'px';
+      // Garante que o wrapper .page tenha as mesmas dimensões para a linkLayer casar
+      node.style.width = viewport.width + 'px';
+      node.style.height = viewport.height + 'px';
+      canvas.style.width = viewport.width + 'px';
+      canvas.style.height = viewport.height + 'px';
+      node.style.width = viewport.width + 'px';
+      node.style.height = viewport.height + 'px';
+
+      await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+      await renderLinks(page, viewport, node);
+    }
+
+    async function renderAll() {
+      loading.style.display = 'block';
+      viewer.innerHTML = '';
+      pageNodes = [];
+      const w = viewer.clientWidth;
+      for (let p=1;p<=pdfDoc.numPages;p++) await renderPage(p, w);
+      loading.style.display = 'none';
+    }
+
+    function debounce(fn,delay=180){let t;return(...a)=>{clearTimeout(t);t=setTimeout(()=>fn.apply(this,a),delay);}};
+
+    (async()=>{
+      try {
+        pdfDoc = await pdfjsLib.getDocument({ url: pdfUrl }).promise;
+        await renderAll();
+      } catch(err){
+        console.error(err);
+        loading.textContent='Falha ao carregar o PDF.';
+      }
+    })();
+
+    addEventListener('resize', debounce(()=>{if(pdfDoc) renderAll();},250));
+
+    document.addEventListener('dblclick',()=>{
+      const el=document.documentElement;
+      if(!document.fullscreenElement) el.requestFullscreen?.(); else document.exitFullscreen?.();
+    });
+  </script>
+</body>
+</html>
